@@ -8,6 +8,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -17,6 +18,7 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
+import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
@@ -35,6 +37,7 @@ import net.minecraft.network.packet.CustomPayload;
 import net.minecraft.registry.RegistryKeys;
 import net.minecraft.resource.DataConfiguration;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.sound.SoundCategory;
 import net.minecraft.util.Identifier;
 import net.minecraft.world.Difficulty;
@@ -54,10 +57,17 @@ import org.slf4j.LoggerFactory;
  * creates a singleplayer world, runs code on the client and on the integrated server,
  * presses keys through the normal keyboard handling and takes screenshots.
  *
- * <p>Like the Fabric API module it keeps the client and the integrated server in step:
- * after each of its ticks the client waits until the server has handled everything the
- * client sent in that tick and has ticked once. A test then sees the same order of
+ * <p>Like the Fabric API module it keeps the client and the integrated server in step.
+ * At the end of each of its ticks the client tells the server which tick that was. The
+ * server answers at the end of its next tick, as the last thing it sends in that tick,
+ * and the client goes on only when it has handled everything up to that answer. So
+ * between two client ticks the server has handled what the client sent and has ticked
+ * once, and the client has taken in the result. A test then sees the same order of
  * events on every run, whatever the frame rate is.
+ *
+ * <p>The game handles what the server sent only once per frame, and a frame that comes
+ * late runs several ticks. Waiting for the server makes frames late, so without the
+ * handling done here most ticks would run on old news from the server.
  */
 final class ClientTestDriver {
 
@@ -67,7 +77,7 @@ final class ClientTestDriver {
 	/** How long a call into the client or server thread may take before the test gives up. */
 	private static final long THREAD_TIMEOUT_SECONDS = 60;
 
-	/** How long the client waits for the server's tick before it goes on without it. */
+	/** How long the client waits for the server's answer before it goes on without it. */
 	private static final long SERVER_TICK_TIMEOUT_MILLIS = 2000;
 
 	/** Sent by the client at the end of each of its ticks, after everything else it sent in that tick. */
@@ -82,15 +92,30 @@ final class ClientTestDriver {
 		}
 	}
 
+	/** The server's answer to a marker: the last thing it sends in its first tick after the marker came in. */
+	private record TickAnswer(long clientTick) implements CustomPayload {
+		static final CustomPayload.Id<TickAnswer> ID = new CustomPayload.Id<>(Identifier.of("waterbucket-test", "tick_answer"));
+		static final PacketCodec<RegistryByteBuf, TickAnswer> CODEC =
+				PacketCodec.tuple(PacketCodecs.VAR_LONG, TickAnswer::clientTick, TickAnswer::new);
+
+		@Override
+		public Id<TickAnswer> getId() {
+			return ID;
+		}
+	}
+
 	private MinecraftClient client;
 	private final AtomicLong clientTicks = new AtomicLong();
 	private int screenshots = 0;
 
-	// Guarded by tickLock: the last client tick whose marker the server received, and the
-	// last one it has ticked after.
-	private final Object tickLock = new Object();
-	private long receivedClientTick = 0;
-	private long answeredClientTick = 0;
+	// On the server thread: the last client tick whose marker came in, and the last one answered.
+	private volatile long receivedClientTick = 0;
+	private long sentAnswer = 0;
+	// On the client thread: the last client tick the server's answer is in for.
+	private volatile long answeredClientTick = 0;
+
+	/** Frames drawn with a world open. */
+	private final AtomicLong worldFrames = new AtomicLong();
 
 	private ClientTestDriver() {
 	}
@@ -103,18 +128,14 @@ final class ClientTestDriver {
 		ClientTestDriver driver = new ClientTestDriver();
 
 		PayloadTypeRegistry.playC2S().register(TickMarker.ID, TickMarker.CODEC);
-		ServerPlayNetworking.registerGlobalReceiver(TickMarker.ID, (marker, context) -> {
-			synchronized (driver.tickLock) {
-				driver.receivedClientTick = marker.clientTick();
-			}
-		});
-		ServerTickEvents.END_SERVER_TICK.register(server -> {
-			synchronized (driver.tickLock) {
-				driver.answeredClientTick = driver.receivedClientTick;
-				driver.tickLock.notifyAll();
-			}
-		});
+		PayloadTypeRegistry.playS2C().register(TickAnswer.ID, TickAnswer.CODEC);
+		ServerPlayNetworking.registerGlobalReceiver(TickMarker.ID,
+				(marker, context) -> driver.receivedClientTick = marker.clientTick());
+		ServerTickEvents.END_SERVER_TICK.register(driver::endServerTick);
+		ClientPlayNetworking.registerGlobalReceiver(TickAnswer.ID,
+				(answer, context) -> driver.answeredClientTick = answer.clientTick());
 		ClientTickEvents.END_CLIENT_TICK.register(driver::endClientTick);
+		WorldRenderEvents.END.register(context -> driver.worldFrames.incrementAndGet());
 
 		ClientLifecycleEvents.CLIENT_STARTED.register(client -> {
 			driver.client = client;
@@ -138,26 +159,30 @@ final class ClientTestDriver {
 		// Keys are pressed by the test, so the mouse can stay with whoever is at the PC.
 		if (client.mouse.isCursorLocked()) client.mouse.unlockCursor();
 
-		// In a running singleplayer world: wait for the server's tick (see the class comment).
+		// In a running singleplayer world: stay in step with the server (see the class comment).
 		// A paused game has no server ticks to wait for.
 		if (client.getNetworkHandler() == null || client.isPaused() || !ClientPlayNetworking.canSend(TickMarker.ID)) return;
 		ClientPlayNetworking.send(new TickMarker(tick));
 
-		long deadline = System.currentTimeMillis() + SERVER_TICK_TIMEOUT_MILLIS;
-		synchronized (tickLock) {
-			while (answeredClientTick < tick) {
-				long left = deadline - System.currentTimeMillis();
-				if (left <= 0) {
-					LOGGER.warn("[gametest] the server did not tick within {} ms of client tick {}", SERVER_TICK_TIMEOUT_MILLIS, tick);
-					return;
-				}
-				try {
-					tickLock.wait(left);
-				} catch (InterruptedException e) {
-					Thread.currentThread().interrupt();
-					return;
-				}
+		// Handle what comes in, the server's packets and the calls of the test, until the
+		// server's answer to this tick was among it.
+		long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(SERVER_TICK_TIMEOUT_MILLIS);
+		while (answeredClientTick < tick) {
+			if (client.runTask()) continue;
+			if (System.nanoTime() > deadline) {
+				LOGGER.warn("[gametest] the server did not answer within {} ms of client tick {}", SERVER_TICK_TIMEOUT_MILLIS, tick);
+				return;
 			}
+			LockSupport.parkNanos(this, 100_000L);
+		}
+	}
+
+	private void endServerTick(MinecraftServer server) {
+		long received = receivedClientTick;
+		if (received == sentAnswer) return;
+		sentAnswer = received;
+		for (ServerPlayerEntity player : server.getPlayerManager().getPlayerList()) {
+			if (ServerPlayNetworking.canSend(player, TickAnswer.ID)) ServerPlayNetworking.send(player, new TickAnswer(received));
 		}
 	}
 
@@ -313,6 +338,16 @@ final class ClientTestDriver {
 	Path takeScreenshot(String name) {
 		String fileName = String.format("%04d_%s.png", screenshots++, name);
 		Path file = client.runDirectory.toPath().resolve(ScreenshotRecorder.SCREENSHOTS_DIRECTORY).resolve(fileName);
+
+		// A frame can be late by several ticks: wait for one that was drawn after this call.
+		if (computeOnClient(c -> c.world != null)) {
+			long drawn = worldFrames.get() + 2;
+			long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(THREAD_TIMEOUT_SECONDS);
+			while (worldFrames.get() < drawn) {
+				if (System.nanoTime() > deadline) throw new AssertionError("the game stopped drawing");
+				waitTicks(1);
+			}
+		}
 
 		// The image is written on a worker thread; the callback runs when that is done.
 		CompletableFuture<Void> written = new CompletableFuture<>();
