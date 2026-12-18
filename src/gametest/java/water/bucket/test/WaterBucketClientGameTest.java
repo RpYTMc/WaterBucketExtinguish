@@ -1,5 +1,6 @@
 package water.bucket.test;
 
+import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.terraformersmc.modmenu.api.ModMenuApi;
 
@@ -51,9 +52,9 @@ import java.util.Map;
  *   <li>Refill: a water source in front, an empty bucket in slot 3 and a water bucket
  *       in slot 4. The press must use the empty bucket, not the full one.</li>
  *   <li>Cobweb: standing in a cobweb with a water bucket, the press places water.</li>
- *   <li>Client commands, the HUD and the settings: with Cloth Config the Mod Menu
- *       button and the settings key open the config screen, without it neither opens
- *       a screen.</li>
+ *   <li>Client commands, the HUD and the settings: the settings key is F9 by default;
+ *       with Cloth Config the Mod Menu button and F9 open the config screen, without it
+ *       neither opens a screen.</li>
  *   <li>Bucket status shown by the HUD: water bucket in the hotbar, only an empty one
  *       there, a bucket only in the main inventory, and no bucket.</li>
  * </ol>
@@ -340,6 +341,14 @@ public final class WaterBucketClientGameTest implements FabricClientGameTest {
 				.orElseThrow(() -> new AssertionError("waterbucket must register a Mod Menu entrypoint"))
 				.getEntrypoint();
 
+		// The settings key: F9 unless the player chose another one. The test presses F9 itself.
+		int[] settingsKey = context.computeOnClient(client -> {
+			KeyMapping mapping = keyMapping(client.options, "key.waterbucket.config");
+			return new int[] {mapping.getDefaultKey().getValue(), mapping.isDefault() ? 1 : 0};
+		});
+		check(settingsKey[0] == InputConstants.KEY_F9, "the settings key must be F9 by default, got key code " + settingsKey[0]);
+		check(settingsKey[1] == 1, "the settings key must be bound to its default key in a fresh game");
+
 		// Cloth Config is optional: the settings screen exists only when it is installed.
 		boolean cloth = FabricLoader.getInstance().isModLoaded("cloth-config");
 		if (cloth) {
@@ -351,10 +360,10 @@ public final class WaterBucketClientGameTest implements FabricClientGameTest {
 			context.setScreen(() -> null);
 			context.waitTicks(2);
 
-			pressKey(context, "key.waterbucket.config");
+			context.getInput().pressKey(InputConstants.KEY_F9);
 			context.waitTicks(5);
 			String keyScreen = currentScreen(context);
-			check(keyScreen != null, "the settings key must open the config screen");
+			check(keyScreen != null, "F9, the settings key, must open the config screen");
 			context.setScreen(() -> null);
 			context.waitTicks(2);
 			LOGGER.info("[gametest] with Cloth Config: Mod Menu and the settings key opened {}", keyScreen);
@@ -362,10 +371,10 @@ public final class WaterBucketClientGameTest implements FabricClientGameTest {
 			boolean noFactoryScreen = context.computeOnClient(client -> modMenu.getModConfigScreenFactory().create(null) == null);
 			check(noFactoryScreen, "without Cloth Config the Mod Menu factory must give no screen");
 
-			pressKey(context, "key.waterbucket.config");
+			context.getInput().pressKey(InputConstants.KEY_F9);
 			context.waitTicks(5);
 			String keyScreen = currentScreen(context);
-			check(keyScreen == null, "without Cloth Config the settings key must not open a screen, got " + keyScreen);
+			check(keyScreen == null, "without Cloth Config F9, the settings key, must not open a screen, got " + keyScreen);
 			LOGGER.info("[gametest] without Cloth Config: no settings screen from Mod Menu or the settings key, screenshot: {}",
 					context.takeScreenshot("waterbucket-settings-key-no-cloth"));
 		}
@@ -430,11 +439,6 @@ public final class WaterBucketClientGameTest implements FabricClientGameTest {
 
 	private static KeyMapping panicKey(Options options) {
 		return keyMapping(options, "key.waterbucket.activate");
-	}
-
-	/** Presses the key bound to this key mapping name through the normal keyboard handling. */
-	private static void pressKey(ClientGameTestContext context, String name) {
-		context.getInput().pressKey(options -> keyMapping(options, name));
 	}
 
 	private static KeyMapping keyMapping(Options options, String name) {
