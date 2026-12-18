@@ -101,7 +101,7 @@ public class WaterBucketClient implements ClientModInitializer {
 		configKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
 				"key.waterbucket.config",
 				InputUtil.Type.KEYSYM,
-				GLFW.GLFW_KEY_P,
+				GLFW.GLFW_KEY_F9,
 				WATERBUCKET_CATEGORY));
 
 		panicKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
