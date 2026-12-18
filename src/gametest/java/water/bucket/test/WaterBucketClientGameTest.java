@@ -7,6 +7,7 @@ import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
 import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.loader.api.FabricLoader;
 
 import net.minecraft.block.Blocks;
@@ -45,7 +46,13 @@ import java.util.Map;
  * <ol>
  *   <li>Fire: on fire, looking down, water bucket in slot 4, sword held. One press
  *       must place the water, pick it back up and give the sword back, on the client
- *       and on the server.</li>
+ *       and on the server. The water may only be picked up once the server has reported
+ *       the fire out, or after the time limit.</li>
+ *   <li>Fire after a stutter: the client runs several ticks back to back while the
+ *       server gets none. The water must still be there afterwards and the fire must
+ *       go out.</li>
+ *   <li>Fire that stays on: the server keeps reporting the player burning. The water
+ *       must stay down at first and be picked up anyway when the time limit is over.</li>
  *   <li>Refill: a water source in front, an empty bucket in slot 3 and a water bucket
  *       in slot 4. The press must use the empty bucket, not the full one.</li>
  *   <li>Cobweb: standing in a cobweb with a water bucket, the press places water.</li>
@@ -66,6 +73,15 @@ public final class WaterBucketClientGameTest implements ClientModInitializer {
 	/** A main-inventory slot, outside the hotbar. */
 	private static final int INVENTORY_SLOT = 20;
 
+	/** The mod's own limits for fire mode (WaterBucketClient): real time and client ticks. */
+	private static final long PICKUP_LIMIT_MS = 250;
+	private static final int PICKUP_LIMIT_MIN_TICKS = 3;
+	/** Client ticks run back to back in the stutter case: the one that places the water and two more. */
+	private static final int STUTTER_TICKS = 3;
+
+	/** While set, the server puts the player back on fire at the end of every tick. */
+	private static volatile boolean keepBurning = false;
+
 	private static final String PANIC_KEY = "key.waterbucket.activate";
 	private static final String SETTINGS_KEY = "key.waterbucket.config";
 
@@ -75,6 +91,15 @@ public final class WaterBucketClientGameTest implements ClientModInitializer {
 	}
 
 	private static void runTest(ClientTestDriver context) {
+		ServerTickEvents.END_SERVER_TICK.register(server -> {
+			if (!keepBurning) return;
+			for (ServerPlayerEntity p : server.getPlayerManager().getPlayerList()) {
+				// 199, not 200: a burning entity is hurt whenever the count is a multiple of 20.
+				p.setFireTicks(199);
+				p.setOnFire(true);
+			}
+		});
+
 		context.createWorld();
 		context.waitForChunksRender();
 		context.waitFor(client -> client.player != null && client.player.isOnGround(), 200);
@@ -83,6 +108,8 @@ public final class WaterBucketClientGameTest implements ClientModInitializer {
 		LOGGER.info("[gametest] player feet at {}", feet);
 
 		fireMode(context, feet);
+		fireModeAfterStutter(context, feet);
+		fireModeWhenFireStaysOn(context, feet);
 		refillMode(context, feet);
 		cobwebMode(context, feet);
 		commandsHudAndScreens(context);
@@ -90,36 +117,161 @@ public final class WaterBucketClientGameTest implements ClientModInitializer {
 	}
 
 	private static void fireMode(ClientTestDriver context, BlockPos feet) {
+		setOnFireWithBucket(context, feet);
+
+		ClientTestDriver.Recording<Tick> ticks = context.record(WaterBucketClientGameTest::readTick);
+		long pressedAt = System.nanoTime();
+		pressPanicKey(context);
+		Pickup pickup = waitForPickup(context, ticks, "fire", pressedAt);
+		check(pickup.fireReportedOut() || pickup.millis() >= PICKUP_LIMIT_MS,
+				"fire: the water was picked up " + pickup.millis() + " ms after the key press, while the server still reported the player burning");
+		context.waitTicks(5);
+
+		checkFireModeDone(context, feet, "fire", 1);
+		LOGGER.info("[gametest] fire mode passed (water back {} ticks after placing, server had reported the fire out: {})",
+				pickup.ticks(), pickup.fireReportedOut());
+	}
+
+	/**
+	 * A stutter: the client makes up for the time it lost by running several ticks back to
+	 * back. The server gets no tick in between and nothing it sent is read. Ticks alone
+	 * say nothing here, so the water has to stay down until the server has had its turn.
+	 */
+	private static void fireModeAfterStutter(ClientTestDriver context, BlockPos feet) {
+		setOnFireWithBucket(context, feet);
+
+		ClientTestDriver.Recording<Tick> ticks = context.record(WaterBucketClientGameTest::readTick);
+		long pressedAt = System.nanoTime();
+		// The first of these ticks places the water.
+		Tick afterStutter = context.pressKeyAndStutter(options -> keyBinding(options, PANIC_KEY), STUTTER_TICKS,
+				WaterBucketClientGameTest::readTick);
+		check(afterStutter.bucket() == Items.BUCKET,
+				"stutter: after " + STUTTER_TICKS + " client ticks without a server tick the water must still be on the ground");
+		check(afterStutter.selectedSlot() == WATER_SLOT,
+				"stutter: the bucket must stay in hand until the pickup, selected slot is " + afterStutter.selectedSlot());
+
+		Pickup pickup = waitForPickup(context, ticks, "stutter", pressedAt);
+		check(pickup.fireReportedOut() || pickup.millis() >= PICKUP_LIMIT_MS,
+				"stutter: the water was picked up " + pickup.millis() + " ms after the key press, while the server still reported the player burning");
+		context.waitTicks(5);
+
+		checkFireModeDone(context, feet, "stutter", 2);
+		waitForDryGround(context, feet);
+		LOGGER.info("[gametest] fire mode after a stutter passed (water back {} ticks after placing, server had reported the fire out: {})",
+				pickup.ticks(), pickup.fireReportedOut());
+	}
+
+	/**
+	 * The fire doesn't go out (as when standing in lava): the server keeps reporting the
+	 * player burning. The water must not come back after a tick or two as if all were
+	 * well, and it must not stay on the ground for good either.
+	 */
+	private static void fireModeWhenFireStaysOn(ClientTestDriver context, BlockPos feet) {
+		setOnFireWithBucket(context, feet);
+		keepBurning = true;
+		try {
+			ClientTestDriver.Recording<Tick> ticks = context.record(WaterBucketClientGameTest::readTick);
+			long pressedAt = System.nanoTime();
+			pressPanicKey(context);
+
+			Pickup pickup = waitForPickup(context, ticks, "fire stays on", pressedAt);
+			check(!pickup.fireReportedOut(), "fire stays on: the test must have kept the fire on until the pickup");
+			check(pickup.ticks() >= PICKUP_LIMIT_MIN_TICKS && pickup.millis() >= PICKUP_LIMIT_MS,
+					"fire stays on: the water came back too early, " + pickup.ticks() + " ticks after placing and "
+							+ pickup.millis() + " ms after the key press");
+			LOGGER.info("[gametest] fire that stays on: water back after {} ticks and {} ms", pickup.ticks(), pickup.millis());
+		} finally {
+			keepBurning = false;
+		}
+		context.runOnServer(s -> player(s).setFireTicks(0));
+		context.waitFor(client -> !client.player.isOnFire(), 100);
+
+		checkFireModeDone(context, feet, "fire stays on", 3);
+		waitForDryGround(context, feet);
+		LOGGER.info("[gametest] fire mode with a fire that stays on passed");
+	}
+
+	/** Sword in hand, water bucket in the hotbar, looking down, burning (as the client sees it too). */
+	private static void setOnFireWithBucket(ClientTestDriver context, BlockPos feet) {
+		context.stopRecording();
 		context.runOnServer(s -> {
 			ServerPlayerEntity p = player(s);
 			p.getInventory().clear();
 			p.getInventory().setStack(SWORD_SLOT, new ItemStack(Items.DIAMOND_SWORD));
 			p.getInventory().setStack(WATER_SLOT, new ItemStack(Items.WATER_BUCKET));
+			p.getServerWorld().setBlockState(feet, Blocks.AIR.getDefaultState());
+			p.setFireTicks(0);
 		});
-		context.waitFor(client -> clientItem(client, WATER_SLOT) == Items.WATER_BUCKET, 100);
+		context.waitFor(client -> clientItem(client, WATER_SLOT) == Items.WATER_BUCKET
+				&& clientItem(client, SWORD_SLOT) == Items.DIAMOND_SWORD
+				&& client.world.getBlockState(feet).isAir() && !client.player.isOnFire(), 100);
 		context.runOnClient(client -> {
 			client.player.getInventory().selectedSlot = SWORD_SLOT;
 			client.player.setPitch(90f);
 		});
-		context.runOnServer(s -> player(s).setFireTicks(200));
+		context.waitTicks(2);
+		context.runOnServer(s -> player(s).setFireTicks(199));
 		context.waitFor(client -> client.player.isOnFire(), 100);
+	}
 
-		pressPanicKey(context);
-		context.waitTicks(10);
+	/** Water that stood for a few ticks starts to spread; wait until what flowed off has dried up. */
+	private static void waitForDryGround(ClientTestDriver context, BlockPos feet) {
+		context.waitFor(client -> {
+			for (int dx = -2; dx <= 2; dx++) {
+				for (int dz = -2; dz <= 2; dz++) {
+					if (!client.world.getFluidState(feet.add(dx, 0, dz)).isEmpty()) return false;
+				}
+			}
+			return true;
+		}, 200);
+	}
 
+	/** The client at the end of one tick: what is in the bucket slot, which slot is held, is the player shown burning. */
+	private record Tick(Item bucket, int selectedSlot, boolean burning, long nanos) { }
+
+	private static Tick readTick(MinecraftClient client) {
+		return new Tick(clientItem(client, WATER_SLOT), client.player.getInventory().selectedSlot,
+				client.player.isOnFire(), System.nanoTime());
+	}
+
+	/** The tick the water bucket was full again in: how many ticks after the placement, and what the client showed. */
+	private record Pickup(int ticks, boolean fireReportedOut, long millis) { }
+
+	/** Waits until the recording shows the water placed and picked back up. The time counts from the key press. */
+	private static Pickup waitForPickup(ClientTestDriver context, ClientTestDriver.Recording<Tick> recording, String name, long pressedAt) {
+		for (int waited = 0; waited <= 100; waited++) {
+			List<Tick> ticks = recording.values();
+			int placed = -1;
+			for (int i = 0; i < ticks.size(); i++) {
+				Tick tick = ticks.get(i);
+				if (placed == -1 && tick.bucket() == Items.BUCKET) {
+					placed = i;
+				} else if (placed != -1 && tick.bucket() == Items.WATER_BUCKET) {
+					context.stopRecording();
+					return new Pickup(i - placed, !tick.burning(), (tick.nanos() - pressedAt) / 1_000_000);
+				}
+			}
+			context.waitTicks(1);
+		}
+		throw new AssertionError(name + ": the water was never picked back up");
+	}
+
+	/** The end of every fire sequence: sword back in hand, bucket full, no water left, not burning. */
+	private static void checkFireModeDone(ClientTestDriver context, BlockPos feet, String name, int expectedFires) {
 		int slot = context.computeOnClient(client -> client.player.getInventory().selectedSlot);
-		check(slot == SWORD_SLOT, "fire: the sword slot must be selected again on the client, got " + slot);
+		check(slot == SWORD_SLOT, name + ": the sword slot must be selected again on the client, got " + slot);
 		check(context.computeOnClient(client -> clientItem(client, WATER_SLOT)) == Items.WATER_BUCKET,
-				"fire: the water must be picked back up into slot " + WATER_SLOT);
+				name + ": the water must be picked back up into slot " + WATER_SLOT);
 		check(context.computeOnServer(s -> player(s).getInventory().selectedSlot) == SWORD_SLOT,
-				"fire: the server must see the sword slot selected again");
+				name + ": the server must see the sword slot selected again");
+		check(context.computeOnServer(s -> player(s).getInventory().getStack(WATER_SLOT).isOf(Items.WATER_BUCKET)),
+				name + ": the server must have the full bucket in slot " + WATER_SLOT);
 		check(context.computeOnServer(s -> player(s).getServerWorld().getBlockState(feet).isAir()),
-				"fire: no water may be left at the feet");
+				name + ": no water may be left at the feet");
 		check(context.computeOnServer(s -> player(s).getFireTicks() <= 0),
-				"fire: the player must not be burning any more");
+				name + ": the player must not be burning any more");
 		int fires = context.computeOnClient(client -> StatsManager.getData().fireExtinguishes);
-		check(fires == 1, "fire: one fire extinguish must be counted, got " + fires);
-		LOGGER.info("[gametest] fire mode passed");
+		check(fires == expectedFires, name + ": " + expectedFires + " fire extinguish(es) must be counted, got " + fires);
 	}
 
 	private static void refillMode(ClientTestDriver context, BlockPos feet) {
@@ -193,7 +345,7 @@ public final class WaterBucketClientGameTest implements ClientModInitializer {
 		}
 		check(ModConfig.INSTANCE.hudPosition == ModConfig.HudPosition.TOP_RIGHT, "hudpos top_right must be applied");
 		int activations = context.computeOnClient(client -> StatsManager.getData().totalActivations);
-		check(activations == 3, "three activations must be counted, got " + activations);
+		check(activations == 5, "five activations must be counted, got " + activations);
 
 		// Clear toasts first: the recipe toast sits exactly where the top-right HUD label is.
 		context.runOnClient(client -> {
