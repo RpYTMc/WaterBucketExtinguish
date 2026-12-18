@@ -14,7 +14,6 @@ import net.minecraft.block.Blocks;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.option.GameOptions;
 import net.minecraft.client.option.KeyBinding;
-import net.minecraft.client.util.InputUtil;
 import net.minecraft.command.argument.EntityAnchorArgumentType;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
@@ -56,9 +55,9 @@ import java.util.Map;
  *   <li>Refill: a water source in front, an empty bucket in slot 3 and a water bucket
  *       in slot 4. The press must use the empty bucket, not the full one.</li>
  *   <li>Cobweb: standing in a cobweb with a water bucket, the press places water.</li>
- *   <li>Client commands, the HUD and the settings: with Cloth Config the Mod Menu
- *       button and the settings key open the config screen, without it neither opens
- *       a screen.</li>
+ *   <li>Client commands, the HUD and the settings: the settings key is F9 by default;
+ *       with Cloth Config the Mod Menu button and F9 open the config screen, without it
+ *       neither opens a screen.</li>
  *   <li>Bucket status shown by the HUD: water bucket in the hotbar, only an empty one
  *       there, a bucket only in the main inventory, and no bucket.</li>
  * </ol>
@@ -361,7 +360,13 @@ public final class WaterBucketClientGameTest implements ClientModInitializer {
 				.orElseThrow(() -> new AssertionError("waterbucket must register a Mod Menu entrypoint"))
 				.getEntrypoint();
 
-		giveSettingsKeyItsOwnKey(context);
+		// The settings key: F9 unless the player chose another one. The test presses F9 itself.
+		int[] settingsKey = context.computeOnClient(client -> {
+			KeyBinding binding = keyBinding(client.options, SETTINGS_KEY);
+			return new int[] {binding.getDefaultKey().getCode(), KeyBindingHelper.getBoundKeyOf(binding).getCode()};
+		});
+		check(settingsKey[0] == GLFW.GLFW_KEY_F9, "the settings key must be F9 by default, got key code " + settingsKey[0]);
+		check(settingsKey[1] == GLFW.GLFW_KEY_F9, "the settings key must be bound to F9 in a fresh game, got key code " + settingsKey[1]);
 
 		// Cloth Config is optional: the settings screen exists only when it is installed.
 		boolean cloth = FabricLoader.getInstance().isModLoaded("cloth-config");
@@ -374,10 +379,10 @@ public final class WaterBucketClientGameTest implements ClientModInitializer {
 			context.setScreen(() -> null);
 			context.waitTicks(2);
 
-			pressKey(context, SETTINGS_KEY);
+			context.pressKey(GLFW.GLFW_KEY_F9);
 			context.waitTicks(5);
 			String keyScreen = currentScreen(context);
-			check(keyScreen != null, "the settings key must open the config screen");
+			check(keyScreen != null, "F9, the settings key, must open the config screen");
 			context.setScreen(() -> null);
 			context.waitTicks(2);
 			LOGGER.info("[gametest] with Cloth Config: Mod Menu and the settings key opened {}", keyScreen);
@@ -385,10 +390,10 @@ public final class WaterBucketClientGameTest implements ClientModInitializer {
 			boolean noFactoryScreen = context.computeOnClient(client -> modMenu.getModConfigScreenFactory().create(null) == null);
 			check(noFactoryScreen, "without Cloth Config the Mod Menu factory must give no screen");
 
-			pressKey(context, SETTINGS_KEY);
+			context.pressKey(GLFW.GLFW_KEY_F9);
 			context.waitTicks(5);
 			String keyScreen = currentScreen(context);
-			check(keyScreen == null, "without Cloth Config the settings key must not open a screen, got " + keyScreen);
+			check(keyScreen == null, "without Cloth Config F9, the settings key, must not open a screen, got " + keyScreen);
 			LOGGER.info("[gametest] without Cloth Config: no settings screen from Mod Menu or the settings key, screenshot: {}",
 					context.takeScreenshot("waterbucket-settings-key-no-cloth"));
 		}
@@ -446,13 +451,9 @@ public final class WaterBucketClientGameTest implements ClientModInitializer {
 		});
 	}
 
+	/** Presses the panic key through the normal keyboard handling and waits one tick. */
 	private static void pressPanicKey(ClientTestDriver context) {
-		pressKey(context, PANIC_KEY);
-	}
-
-	/** Presses the key bound to this key binding id through the normal keyboard handling. */
-	private static void pressKey(ClientTestDriver context, String id) {
-		context.pressKey(options -> keyBinding(options, id));
+		context.pressKey(options -> keyBinding(options, PANIC_KEY));
 	}
 
 	private static KeyBinding keyBinding(GameOptions options, String id) {
@@ -460,33 +461,6 @@ public final class WaterBucketClientGameTest implements ClientModInitializer {
 				.filter(binding -> binding.getTranslationKey().equals(id))
 				.findFirst()
 				.orElseThrow(() -> new AssertionError("the key binding " + id + " must be registered"));
-	}
-
-	/**
-	 * In this Minecraft version a key press reaches only one of the key bindings on that
-	 * key. The default settings key (P) is also vanilla's Social Interactions key, so with
-	 * the default keys the mod may never see the press. The log says so, and the settings
-	 * key is moved to a free key, as a player has to do in the Controls screen.
-	 */
-	private static void giveSettingsKeyItsOwnKey(ClientTestDriver context) {
-		List<String> sharing = context.computeOnClient(client -> {
-			KeyBinding settings = keyBinding(client.options, SETTINGS_KEY);
-			return Arrays.stream(client.options.allKeys)
-					.filter(other -> other != settings && other.equals(settings))
-					.map(KeyBinding::getTranslationKey)
-					.toList();
-		});
-		if (sharing.isEmpty()) return;
-
-		LOGGER.warn("[gametest] the default settings key is also the key of {}, and only one of them gets the press: "
-				+ "moving the settings key to F9 for the test", sharing);
-		context.runOnClient(client -> {
-			InputUtil.Key free = InputUtil.Type.KEYSYM.createFromCode(GLFW.GLFW_KEY_F9);
-			check(Arrays.stream(client.options.allKeys).noneMatch(other -> KeyBindingHelper.getBoundKeyOf(other).equals(free)),
-					"F9 must not be bound to anything");
-			keyBinding(client.options, SETTINGS_KEY).setBoundKey(free);
-			KeyBinding.updateKeysByCode();
-		});
 	}
 
 	/** Class name of the open screen, or null when none is open. */

@@ -376,7 +376,15 @@ final class ClientTestDriver {
 	 * {@code Keyboard#onKey}, the method the game is called on for a real key press.
 	 */
 	void pressKey(Function<GameOptions, KeyBinding> keyBinding) {
-		InputUtil.Key key = boundKey(keyBinding);
+		pressKey(boundKey(keyBinding));
+	}
+
+	/** Presses and releases this key of the keyboard (a GLFW key code), whatever is bound to it. */
+	void pressKey(int keyCode) {
+		pressKey(InputUtil.Type.KEYSYM.createFromCode(keyCode));
+	}
+
+	private void pressKey(InputUtil.Key key) {
 		runOnClient(c -> pressOrRelease(c, key, GLFW.GLFW_PRESS));
 		waitTicks(1);
 		runOnClient(c -> pressOrRelease(c, key, GLFW.GLFW_RELEASE));
