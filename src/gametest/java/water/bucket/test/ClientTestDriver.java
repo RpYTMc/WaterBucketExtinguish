@@ -2,8 +2,11 @@ package water.bucket.test;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -19,6 +22,7 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderEvents;
+import net.fabricmc.fabric.api.event.Event;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.networking.v1.PacketByteBufs;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
@@ -65,6 +69,9 @@ import org.slf4j.LoggerFactory;
  * <p>The game handles what the server sent only once per frame, and a frame that comes
  * late runs several ticks. Waiting for the server makes frames late, so without the
  * handling done here most ticks would run on old news from the server.
+ *
+ * <p>A test can also ask for the opposite of being in step, a stutter: several client
+ * ticks in a row while the server stands still.
  */
 final class ClientTestDriver {
 
@@ -95,6 +102,30 @@ final class ClientTestDriver {
 	/** Frames drawn with a world open. */
 	private final AtomicLong worldFrames = new AtomicLong();
 
+	/** Set on the client thread while it runs the ticks of a stutter: those don't wait for the server. */
+	private boolean stuttering = false;
+
+	private volatile Recording<?> recording = null;
+
+	/** What a test wanted to know about every client tick, read at the end of each one. */
+	static final class Recording<T> {
+		private final Function<MinecraftClient, T> probe;
+		private final List<T> values = new ArrayList<>();
+
+		private Recording(Function<MinecraftClient, T> probe) {
+			this.probe = probe;
+		}
+
+		private synchronized void read(MinecraftClient client) {
+			values.add(probe.apply(client));
+		}
+
+		/** One value per client tick since the recording started, oldest first. */
+		synchronized List<T> values() {
+			return new ArrayList<>(values);
+		}
+	}
+
 	private ClientTestDriver() {
 	}
 
@@ -117,7 +148,10 @@ final class ClientTestDriver {
 			long clientTick = buf.readVarLong();
 			client.execute(() -> driver.answeredClientTick = clientTick);
 		});
-		ClientTickEvents.END_CLIENT_TICK.register(driver::endClientTick);
+		// After the mod's own tick handler, so a recording shows the tick as the mod left it.
+		Identifier afterMods = new Identifier("waterbucket-test", "after_mods");
+		ClientTickEvents.END_CLIENT_TICK.addPhaseOrdering(Event.DEFAULT_PHASE, afterMods);
+		ClientTickEvents.END_CLIENT_TICK.register(afterMods, driver::endClientTick);
 		WorldRenderEvents.END.register(context -> driver.worldFrames.incrementAndGet());
 
 		ClientLifecycleEvents.CLIENT_STARTED.register(client -> {
@@ -141,6 +175,12 @@ final class ClientTestDriver {
 
 		// Keys are pressed by the test, so the mouse can stay with whoever is at the PC.
 		if (client.mouse.isCursorLocked()) client.mouse.unlockCursor();
+
+		Recording<?> current = recording;
+		if (current != null && client.player != null) current.read(client);
+
+		// In a stutter the client doesn't wait for anyone.
+		if (stuttering) return;
 
 		// In a running singleplayer world: stay in step with the server (see the class comment).
 		// A paused game has no server ticks to wait for.
@@ -258,6 +298,21 @@ final class ClientTestDriver {
 		}
 	}
 
+	/**
+	 * Reads this at the end of every client tick from now on, after the mod has handled the
+	 * tick, until the next call or {@link #stopRecording()}. Unlike a look from the test
+	 * thread it misses no tick and sees nothing that came in after the tick.
+	 */
+	<T> Recording<T> record(Function<MinecraftClient, T> probe) {
+		Recording<T> started = new Recording<>(probe);
+		recording = started;
+		return started;
+	}
+
+	void stopRecording() {
+		recording = null;
+	}
+
 	// ------------------------------------------------------------------
 	// Client and server threads
 	// ------------------------------------------------------------------
@@ -310,13 +365,66 @@ final class ClientTestDriver {
 	 * {@code Keyboard#onKey}, the method the game is called on for a real key press.
 	 */
 	void pressKey(Function<GameOptions, KeyBinding> keyBinding) {
+		InputUtil.Key key = boundKey(keyBinding);
+		runOnClient(c -> pressOrRelease(c, key, GLFW.GLFW_PRESS));
+		waitTicks(1);
+		runOnClient(c -> pressOrRelease(c, key, GLFW.GLFW_RELEASE));
+	}
+
+	/**
+	 * A stutter, as after a frame that took too long: the key is pressed and the client runs
+	 * this many ticks back to back, the first of which handles the key. Meanwhile the server
+	 * stands still: it doesn't tick and reads nothing the client sends. Returns what
+	 * {@code after} sees right after the last of those ticks, before the server goes on.
+	 */
+	<T> T pressKeyAndStutter(Function<GameOptions, KeyBinding> keyBinding, int ticks, Function<MinecraftClient, T> after) {
+		InputUtil.Key key = boundKey(keyBinding);
+		MinecraftServer server = server();
+
+		// A task on the server thread that doesn't return until the client is done.
+		CountDownLatch serverHeld = new CountDownLatch(1);
+		CountDownLatch clientDone = new CountDownLatch(1);
+		server.execute(() -> {
+			serverHeld.countDown();
+			await(clientDone, "the client did not finish its stutter");
+		});
+		await(serverHeld, "the server did not get to the task that holds it still");
+
+		try {
+			return computeOnClient(c -> {
+				stuttering = true;
+				try {
+					pressOrRelease(c, key, GLFW.GLFW_PRESS);
+					for (int i = 0; i < ticks; i++) c.tick();
+					pressOrRelease(c, key, GLFW.GLFW_RELEASE);
+					return after.apply(c);
+				} finally {
+					stuttering = false;
+				}
+			});
+		} finally {
+			clientDone.countDown();
+		}
+	}
+
+	private InputUtil.Key boundKey(Function<GameOptions, KeyBinding> keyBinding) {
 		InputUtil.Key key = computeOnClient(c -> KeyBindingHelper.getBoundKeyOf(keyBinding.apply(c.options)));
 		if (key.getCategory() != InputUtil.Type.KEYSYM) {
 			throw new AssertionError("only keyboard keys can be pressed, got " + key);
 		}
-		runOnClient(c -> c.keyboard.onKey(c.getWindow().getHandle(), key.getCode(), 0, GLFW.GLFW_PRESS, 0));
-		waitTicks(1);
-		runOnClient(c -> c.keyboard.onKey(c.getWindow().getHandle(), key.getCode(), 0, GLFW.GLFW_RELEASE, 0));
+		return key;
+	}
+
+	private static void pressOrRelease(MinecraftClient client, InputUtil.Key key, int action) {
+		client.keyboard.onKey(client.getWindow().getHandle(), key.getCode(), 0, action, 0);
+	}
+
+	private static void await(CountDownLatch latch, String otherwise) {
+		try {
+			if (!latch.await(THREAD_TIMEOUT_SECONDS, TimeUnit.SECONDS)) throw new AssertionError(otherwise);
+		} catch (InterruptedException e) {
+			throw new AssertionError("interrupted while waiting", e);
+		}
 	}
 
 	void setScreen(Supplier<Screen> screen) {
