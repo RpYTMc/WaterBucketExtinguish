@@ -99,7 +99,7 @@ public class WaterBucketClient implements ClientModInitializer {
 		configKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
 				"key.waterbucket.config",
 				InputConstants.Type.KEYSYM,
-				GLFW.GLFW_KEY_P,
+				GLFW.GLFW_KEY_F9,
 				WATERBUCKET_CATEGORY));
 
 		panicKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
