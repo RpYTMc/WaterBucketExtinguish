@@ -8,11 +8,13 @@ There is one branch per Minecraft version, named `mc/` plus the Minecraft versio
 
 | Branch | Minecraft | Java | Notes |
 |---|---|---|---|
+| `mc/26.4` | 26.4, 26.4.1 | 25 | Mojang names. Has the in-game test |
 | `mc/26.3` | 26.3 | 25 | Mojang names. Has the in-game test |
 | `mc/26.2` | 26.2 | 25 | Mojang names. Has the in-game test |
 | `mc/26.1` | 26.1, 26.1.1, 26.1.2 | 25 | Mojang names, no remapping (26.1 is unobfuscated). Has the in-game test |
-| `mc/1.21.11` | 1.21.11 | 21 | Yarn names. Has the in-game test |
-| `mc/1.20.1` | 1.20.1 | 17 | Yarn names. No in-game test, test by hand |
+| `mc/1.21.11` | 1.21.9, 1.21.10, 1.21.11 | 21 | Yarn names. Has the in-game test |
+| `mc/1.21.1` | 1.21, 1.21.1 | 21 | Yarn names. Has the in-game test, with its own test driver |
+| `mc/1.20.1` | 1.20.1 | 17 | Yarn names. Has the in-game test, with its own test driver |
 
 The default branch on GitHub is the newest Minecraft version. A fix goes to every branch that still gets updates. `README.md`, `CONTRIBUTING.md` and `LICENSE` are the same on every branch, so copy changes to all of them.
 
@@ -26,7 +28,7 @@ The jar lands in `build/libs/`. Gradle has to run on a JDK at least as new as th
 
 ## In-game test
 
-On `mc/1.21.11` and every 26.x branch:
+On every branch:
 
 ```bash
 ./gradlew runClientGameTest
@@ -34,7 +36,11 @@ On `mc/1.21.11` and every 26.x branch:
 
 It opens a real game window, creates a world and plays the fire, refill and cobweb cases, then checks the commands, the HUD and the settings screen. It takes about a minute. Screenshots are saved to `build/run/clientGameTest/screenshots/`.
 
-`mc/1.20.1` can't have it: Fabric API for 1.20.1 has no client test module. Test that version by hand in a 1.20.1 instance: fire, cobweb, refill, the HUD, `/waterbucket help`, and joining a server without getting kicked.
+The fire case is played three ways: normally, after a stutter (the client runs three ticks in a row while the server gets none), and with a fire the server keeps on. In the first two the water may only be picked up once the server has reported the fire out. In the third it has to come back anyway when the time limit is over.
+
+`mc/1.21.11` and the 26.x branches use Fabric API's client test module. Fabric API has no such module for 1.21.1 and 1.20.1, so `mc/1.21.1` and `mc/1.20.1` bring a small driver of their own, `ClientTestDriver` in `src/gametest`, and the same cases written for it.
+
+The test plays in a singleplayer world. It doesn't cover joining a server, so try that by hand before a release.
 
 ## Porting to a new Minecraft version
 
