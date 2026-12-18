@@ -33,6 +33,42 @@ loom {
 
 }
 
+// In-game test: ./gradlew runClientGameTest starts a real client, creates a
+// singleplayer world and drives the panic key (src/gametest). Fabric API has no
+// client game test module for 1.20.1, so the test brings its own small driver
+// (ClientTestDriver) and is wired up here by hand.
+sourceSets {
+	gametest {
+		compileClasspath += sourceSets.main.compileClasspath + sourceSets.main.output + sourceSets.client.compileClasspath + sourceSets.client.output
+		runtimeClasspath += sourceSets.main.runtimeClasspath + sourceSets.main.output + sourceSets.client.runtimeClasspath + sourceSets.client.output
+	}
+}
+
+loom {
+	mods {
+		"waterbucket-test" {
+			sourceSet sourceSets.gametest
+		}
+	}
+
+	runs {
+		clientGameTest {
+			inherit client
+			name = "Client Game Test"
+			source sourceSets.gametest
+			runDir = "build/run/clientGameTest"
+		}
+	}
+}
+
+// Every test run starts from an empty game folder: new world, default config, no stats.
+def clientGameTestRunDir = layout.buildDirectory.dir("run/clientGameTest").get().asFile
+tasks.matching { it.name == "runClientGameTest" }.configureEach {
+	doFirst {
+		clientGameTestRunDir.deleteDir()
+	}
+}
+
 dependencies {
 	// To change the versions see the gradle.properties file
 	minecraft "com.mojang:minecraft:${project.minecraft_version}"

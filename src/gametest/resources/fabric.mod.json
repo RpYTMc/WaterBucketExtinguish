@@ -1,0 +1,15 @@
+{
+	"schemaVersion": 1,
+	"id": "waterbucket-test",
+	"version": "1.0.0",
+	"name": "Water Bucket Extinguish client game test",
+	"environment": "client",
+	"entrypoints": {
+		"client": [
+			"water.bucket.test.WaterBucketClientGameTest"
+		]
+	},
+	"depends": {
+		"waterbucket": "*"
+	}
+}
