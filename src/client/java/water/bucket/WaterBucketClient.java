@@ -19,7 +19,6 @@ import net.minecraft.sound.SoundEvents;
 import net.minecraft.text.Text;
 import net.minecraft.util.Formatting;
 import net.minecraft.util.Hand;
-import net.minecraft.util.Identifier;
 import net.minecraft.world.World;
 
 import org.lwjgl.glfw.GLFW;
@@ -35,8 +34,7 @@ import water.bucket.util.HotbarUtils;
 
 public class WaterBucketClient implements ClientModInitializer {
 
-	private static final KeyBinding.Category WATERBUCKET_CATEGORY =
-			KeyBinding.Category.create(Identifier.of("waterbucket", "general"));
+	private static final String WATERBUCKET_CATEGORY = "key.category.waterbucket.general";
 
 	/** Client ticks between placing the water in fire mode and picking it back up. */
 	private static final int PICKUP_DELAY_TICKS = 1;
@@ -127,7 +125,7 @@ public class WaterBucketClient implements ClientModInitializer {
 		int bucketSlot = HotbarUtils.findBucketSlotFor(client.player, mode);
 		if (bucketSlot == -1) return; // resolveMode already guarantees a bucket; purely defensive
 
-		previousSlot = client.player.getInventory().getSelectedSlot();
+		previousSlot = client.player.getInventory().selectedSlot;
 		selectSlot(client, bucketSlot);
 
 		UseResult result = useHeldItem(client);
@@ -239,8 +237,8 @@ public class WaterBucketClient implements ClientModInitializer {
 	 */
 	private static void selectSlot(MinecraftClient client, int slot) {
 		if (slot < 0 || slot > 8) return;
-		if (client.player.getInventory().getSelectedSlot() == slot) return;
-		client.player.getInventory().setSelectedSlot(slot);
+		if (client.player.getInventory().selectedSlot == slot) return;
+		client.player.getInventory().selectedSlot = slot;
 	}
 
 	private void restoreSlot(MinecraftClient client) {
