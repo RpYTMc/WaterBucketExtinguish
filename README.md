@@ -47,7 +47,8 @@ Download the file whose name ends with your Minecraft version:
 | 26.3 | `+mc26.3.jar` | 25 |
 | 26.2 | `+mc26.2.jar` | 25 |
 | 26.1, 26.1.1, 26.1.2 | `+mc26.1.jar` | 25 |
-| 1.21.11 | `+mc1.21.11.jar` | 21 |
+| 1.21.9, 1.21.10, 1.21.11 | `+mc1.21.11.jar` | 21 |
+| 1.21, 1.21.1 | `+mc1.21.1.jar` | 21 |
 | 1.20.1 | `+mc1.20.1.jar` | 17 |
 
 Every version needs [Fabric Loader](https://fabricmc.net/use/) and [Fabric API](https://modrinth.com/mod/fabric-api). [Cloth Config](https://modrinth.com/mod/cloth-config) adds the settings screen and [Mod Menu](https://modrinth.com/mod/modmenu) adds a settings button to the mod list; both are optional. The official Minecraft launcher already comes with the right Java.
@@ -62,7 +63,7 @@ Press <kbd>]</kbd>. What it does depends on the situation:
 | Stuck in a cobweb | Places water to wash the cobweb away. Press again to pick the water back up |
 | Not on fire, with an empty bucket in the hotbar | Fills the empty bucket from the water you are looking at |
 
-Press <kbd>P</kbd> to open the settings (needs Cloth Config). You can change both keys in Options, Controls, Key Binds.
+Press <kbd>F9</kbd> to open the settings (needs Cloth Config). You can change both keys in Options, Controls, Key Binds. If you had the mod before version 1.4.5, the settings key is still the one saved in your options, <kbd>P</kbd> unless you changed it.
 
 The bucket has to be in your hotbar. With a full and an empty bucket there, the mod uses the right one for the job. If the key can't do anything, a short message tells you why, for example "Look down to place water" or "No bucket in hotbar". By default the key does nothing in the Nether, where water can't be placed anyway.
 
