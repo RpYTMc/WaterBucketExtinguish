@@ -9,6 +9,7 @@ import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.loader.api.FabricLoader;
 
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.client.option.KeyBinding;
 import net.minecraft.client.util.InputUtil;
 import net.minecraft.entity.effect.StatusEffects;
@@ -38,8 +39,26 @@ public class WaterBucketClient implements ClientModInitializer {
 	private static final KeyBinding.Category WATERBUCKET_CATEGORY =
 			KeyBinding.Category.create(Identifier.of("waterbucket", "general"));
 
-	/** Client ticks between placing the water in fire mode and picking it back up. */
-	private static final int PICKUP_DELAY_TICKS = 1;
+	/**
+	 * Fire mode picks the water back up as soon as the server reports the fire out. When
+	 * that report doesn't come (standing in fire or lava, a slow connection), the water is
+	 * picked up anyway once BOTH limits below are reached, so the player is never left
+	 * holding an empty bucket with the water on the ground.
+	 *
+	 * The server only puts the fire out in one of its own ticks, with the water there.
+	 * Client ticks can't tell whether that happened: after a stutter the client runs the
+	 * ticks it missed back to back, in no time at all and without reading anything from
+	 * the server in between. So the limit is real time. 250 ms is five server ticks, and
+	 * the pickup travels as long as the placement did: the game, the server or the
+	 * connection has to hang for a quarter of a second before the water can be gone
+	 * without a server tick having used it. In a singleplayer world the report takes
+	 * 2 to 4 ticks (100 to 200 ms), so there the limit is normally not reached.
+	 *
+	 * The tick minimum is for a game that is made to run slower than real time (a lowered
+	 * tick rate): there 250 ms can pass with hardly a tick in it.
+	 */
+	private static final long PICKUP_LIMIT_NANOS = 250_000_000L;
+	private static final int PICKUP_LIMIT_MIN_TICKS = 3;
 	/** Minimum ticks between two "can't use" hints so key spam doesn't spam the action bar. */
 	private static final int FAIL_HINT_COOLDOWN_TICKS = 12;
 	/** Stats are flushed to disk at most this often (200 ticks = 10 s). */
@@ -51,7 +70,11 @@ public class WaterBucketClient implements ClientModInitializer {
 	// Fire mode is a two-step sequence: place now, pick the water back up on a later tick.
 	private boolean pickupPending = false;
 	private boolean placedThisTick = false;
-	private int pickupTimer = 0;
+	private int ticksSincePlaced = 0;
+	private long placedAtNanos = 0L;
+	private int pendingBucketSlot = -1;
+	private ClientPlayerEntity pendingPlayer = null;
+	private boolean serverFireSeen = false;
 	private int previousSlot = -1;
 
 	private int failHintCooldown = 0;
@@ -157,7 +180,11 @@ public class WaterBucketClient implements ClientModInitializer {
 					// Keep the bucket selected; the pickup follows on a later tick.
 					pickupPending = true;
 					placedThisTick = true;
-					pickupTimer = PICKUP_DELAY_TICKS;
+					ticksSincePlaced = 0;
+					placedAtNanos = System.nanoTime();
+					pendingBucketSlot = bucketSlot;
+					pendingPlayer = client.player;
+					serverFireSeen = serverSaysBurning(client.player);
 				} else {
 					// Nothing was placed (blocked spot, water already there, ...):
 					// don't leave the player holding the bucket instead of their weapon.
@@ -181,13 +208,49 @@ public class WaterBucketClient implements ClientModInitializer {
 
 		if (!pickupPending) return;
 
-		// The tick the water was placed in doesn't count towards the delay.
+		// Never in the tick the water was placed in: the server can't have used it yet.
 		if (placedThisTick) {
 			placedThisTick = false;
 			return;
 		}
 
-		if (--pickupTimer > 0) return;
+		// A paused singleplayer world stands still on both sides; the wait starts over when it goes on.
+		if (client.isPaused()) {
+			ticksSincePlaced = 0;
+			placedAtNanos = System.nanoTime();
+			return;
+		}
+
+		ClientPlayerEntity player = client.player;
+
+		// Died, respawned or changed world: the water is no longer ours to fetch.
+		if (player != pendingPlayer || !player.isAlive()) {
+			resetSequence();
+			return;
+		}
+
+		// The player picked another slot by hand: that choice stands, and what is held now is not to be used.
+		if (player.getInventory().getSelectedSlot() != pendingBucketSlot) {
+			resetSequence();
+			return;
+		}
+
+		// The empty bucket is gone (the server refused the placement and gave the water back,
+		// or the bucket was moved or dropped): a right-click now would use something else.
+		if (!player.getMainHandStack().isOf(Items.BUCKET)) {
+			restoreSlot(client);
+			resetSequence();
+			return;
+		}
+
+		ticksSincePlaced++;
+
+		// "Out" only counts as the server's word once the server has been seen to say "burning".
+		if (serverSaysBurning(player)) serverFireSeen = true;
+		boolean fireOut = serverFireSeen && !player.isOnFire();
+		boolean limitReached = ticksSincePlaced >= PICKUP_LIMIT_MIN_TICKS
+				&& System.nanoTime() - placedAtNanos >= PICKUP_LIMIT_NANOS;
+		if (!fireOut && !limitReached) return;
 
 		UseResult result = useHeldItem(client);
 
@@ -196,13 +259,27 @@ public class WaterBucketClient implements ClientModInitializer {
 		}
 
 		restoreSlot(client);
-		pickupPending = false;
+		resetSequence();
+	}
+
+	/**
+	 * On the client isOnFire() is true for two reasons. One is a flag the server sends
+	 * and the client never changes itself. The other is the client's own fire timer: it
+	 * is reset every tick and only runs again while the player touches fire or lava,
+	 * which is the client's guess. With the timer at rest the answer is the server's.
+	 */
+	private static boolean serverSaysBurning(ClientPlayerEntity player) {
+		return player.getFireTicks() <= 0 && player.isOnFire();
 	}
 
 	private void resetSequence() {
 		pickupPending = false;
 		placedThisTick = false;
-		pickupTimer = 0;
+		ticksSincePlaced = 0;
+		placedAtNanos = 0L;
+		pendingBucketSlot = -1;
+		pendingPlayer = null;
+		serverFireSeen = false;
 		previousSlot = -1;
 	}
 
