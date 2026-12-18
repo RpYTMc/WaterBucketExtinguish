@@ -43,6 +43,7 @@ Download the file whose name ends with your Minecraft version:
 
 | Minecraft | File name ends with | Java |
 |---|---|---|
+| 26.4, 26.4.1 | `+mc26.4.jar` | 25 |
 | 26.3 | `+mc26.3.jar` | 25 |
 | 26.2 | `+mc26.2.jar` | 25 |
 | 26.1, 26.1.1, 26.1.2 | `+mc26.1.jar` | 25 |
