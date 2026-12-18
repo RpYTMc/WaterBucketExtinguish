@@ -1,0 +1,325 @@
+package water.bucket.test;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
+
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
+
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.option.GameOptions;
+import net.minecraft.client.option.KeyBinding;
+import net.minecraft.client.tutorial.TutorialStep;
+import net.minecraft.client.util.InputUtil;
+import net.minecraft.client.util.ScreenshotRecorder;
+import net.minecraft.network.RegistryByteBuf;
+import net.minecraft.network.codec.PacketCodec;
+import net.minecraft.network.codec.PacketCodecs;
+import net.minecraft.network.packet.CustomPayload;
+import net.minecraft.registry.RegistryKeys;
+import net.minecraft.resource.DataConfiguration;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.sound.SoundCategory;
+import net.minecraft.util.Identifier;
+import net.minecraft.world.Difficulty;
+import net.minecraft.world.GameMode;
+import net.minecraft.world.GameRules;
+import net.minecraft.world.gen.GeneratorOptions;
+import net.minecraft.world.gen.WorldPresets;
+import net.minecraft.world.level.LevelInfo;
+
+import org.lwjgl.glfw.GLFW;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * Fabric API has no client game test module for 1.21.1, so this does the small part
+ * of it the test needs: it runs the test on its own thread next to a real client,
+ * creates a singleplayer world, runs code on the client and on the integrated server,
+ * presses keys through the normal keyboard handling and takes screenshots.
+ *
+ * <p>Like the Fabric API module it keeps the client and the integrated server in step:
+ * after each of its ticks the client waits until the server has handled everything the
+ * client sent in that tick and has ticked once. A test then sees the same order of
+ * events on every run, whatever the frame rate is.
+ */
+final class ClientTestDriver {
+
+	private static final Logger LOGGER = LoggerFactory.getLogger("waterbucket-test");
+
+	private static final String WORLD_NAME = "waterbucket-test";
+	/** How long a call into the client or server thread may take before the test gives up. */
+	private static final long THREAD_TIMEOUT_SECONDS = 60;
+
+	/** How long the client waits for the server's tick before it goes on without it. */
+	private static final long SERVER_TICK_TIMEOUT_MILLIS = 2000;
+
+	/** Sent by the client at the end of each of its ticks, after everything else it sent in that tick. */
+	private record TickMarker(long clientTick) implements CustomPayload {
+		static final CustomPayload.Id<TickMarker> ID = new CustomPayload.Id<>(Identifier.of("waterbucket-test", "tick_marker"));
+		static final PacketCodec<RegistryByteBuf, TickMarker> CODEC =
+				PacketCodec.tuple(PacketCodecs.VAR_LONG, TickMarker::clientTick, TickMarker::new);
+
+		@Override
+		public Id<TickMarker> getId() {
+			return ID;
+		}
+	}
+
+	private MinecraftClient client;
+	private final AtomicLong clientTicks = new AtomicLong();
+	private int screenshots = 0;
+
+	// Guarded by tickLock: the last client tick whose marker the server received, and the
+	// last one it has ticked after.
+	private final Object tickLock = new Object();
+	private long receivedClientTick = 0;
+	private long answeredClientTick = 0;
+
+	private ClientTestDriver() {
+	}
+
+	/**
+	 * Call from the mod initializer. Runs the test once the client has started. The game
+	 * closes when the test is done; a failed test exits with code 1.
+	 */
+	static void start(Consumer<ClientTestDriver> test) {
+		ClientTestDriver driver = new ClientTestDriver();
+
+		PayloadTypeRegistry.playC2S().register(TickMarker.ID, TickMarker.CODEC);
+		ServerPlayNetworking.registerGlobalReceiver(TickMarker.ID, (marker, context) -> {
+			synchronized (driver.tickLock) {
+				driver.receivedClientTick = marker.clientTick();
+			}
+		});
+		ServerTickEvents.END_SERVER_TICK.register(server -> {
+			synchronized (driver.tickLock) {
+				driver.answeredClientTick = driver.receivedClientTick;
+				driver.tickLock.notifyAll();
+			}
+		});
+		ClientTickEvents.END_CLIENT_TICK.register(driver::endClientTick);
+
+		ClientLifecycleEvents.CLIENT_STARTED.register(client -> {
+			driver.client = client;
+
+			// The test must not depend on the window having focus or on first-run screens,
+			// and it should stay quiet.
+			client.options.pauseOnLostFocus = false;
+			client.options.onboardAccessibility = false;
+			client.options.tutorialStep = TutorialStep.NONE;
+			client.options.getSoundVolumeOption(SoundCategory.MASTER).setValue(0.0);
+
+			Thread thread = new Thread(() -> driver.run(test), "Test thread");
+			thread.setDaemon(true);
+			thread.start();
+		});
+	}
+
+	private void endClientTick(MinecraftClient client) {
+		long tick = clientTicks.incrementAndGet();
+
+		// Keys are pressed by the test, so the mouse can stay with whoever is at the PC.
+		if (client.mouse.isCursorLocked()) client.mouse.unlockCursor();
+
+		// In a running singleplayer world: wait for the server's tick (see the class comment).
+		// A paused game has no server ticks to wait for.
+		if (client.getNetworkHandler() == null || client.isPaused() || !ClientPlayNetworking.canSend(TickMarker.ID)) return;
+		ClientPlayNetworking.send(new TickMarker(tick));
+
+		long deadline = System.currentTimeMillis() + SERVER_TICK_TIMEOUT_MILLIS;
+		synchronized (tickLock) {
+			while (answeredClientTick < tick) {
+				long left = deadline - System.currentTimeMillis();
+				if (left <= 0) {
+					LOGGER.warn("[gametest] the server did not tick within {} ms of client tick {}", SERVER_TICK_TIMEOUT_MILLIS, tick);
+					return;
+				}
+				try {
+					tickLock.wait(left);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+					return;
+				}
+			}
+		}
+	}
+
+	private void run(Consumer<ClientTestDriver> test) {
+		try {
+			// The first screen after the loading overlay: the title screen.
+			waitFor(c -> c.getOverlay() == null && c.currentScreen != null, 6000);
+			String firstScreen = computeOnClient(c -> c.currentScreen.getClass().getName());
+			LOGGER.info("[gametest] client started, first screen {}", firstScreen);
+
+			test.accept(this);
+
+			LOGGER.info("[gametest] all tests passed, closing the game");
+			client.execute(client::scheduleStop);
+		} catch (Throwable t) {
+			LOGGER.error("[gametest] FAILED", t);
+			// A non-zero exit code makes the Gradle task fail.
+			System.exit(1);
+		}
+	}
+
+	// ------------------------------------------------------------------
+	// World
+	// ------------------------------------------------------------------
+
+	/** Creates and joins a new survival superflat world: cheats on, no structures, no mobs, fixed time and weather. */
+	void createWorld() {
+		runOnClient(c -> {
+			GameRules rules = new GameRules();
+			rules.get(GameRules.DO_DAYLIGHT_CYCLE).set(false, null);
+			rules.get(GameRules.DO_WEATHER_CYCLE).set(false, null);
+			rules.get(GameRules.DO_MOB_SPAWNING).set(false, null);
+
+			LevelInfo levelInfo = new LevelInfo(WORLD_NAME, GameMode.SURVIVAL, false, Difficulty.NORMAL, true,
+					rules, DataConfiguration.SAFE_MODE);
+			c.createIntegratedServerLoader().createAndStart(WORLD_NAME, levelInfo, new GeneratorOptions(0L, false, false),
+					registries -> registries.get(RegistryKeys.WORLD_PRESET).entryOf(WorldPresets.FLAT).value()
+							.createDimensionsRegistryHolder(),
+					c.currentScreen);
+		});
+		waitFor(c -> c.player != null && c.world != null && c.currentScreen == null, 1200);
+	}
+
+	/** Waits until the chunks around the player are built and drawn, and stay that way for 20 ticks. */
+	void waitForChunksRender() {
+		long end = clientTicks.get() + 1200;
+		int calmTicks = 0;
+		while (calmTicks < 20) {
+			boolean drawn = computeOnClient(c -> c.world != null
+					&& c.worldRenderer.getCompletedChunkCount() > 0
+					&& c.worldRenderer.isTerrainRenderComplete());
+			calmTicks = drawn ? calmTicks + 1 : 0;
+			if (clientTicks.get() >= end) throw new AssertionError("the chunks were not drawn within 1200 ticks");
+			waitTicks(1);
+		}
+	}
+
+	// ------------------------------------------------------------------
+	// Waiting
+	// ------------------------------------------------------------------
+
+	/** Waits for this many client ticks. */
+	void waitTicks(int ticks) {
+		long target = clientTicks.get() + ticks;
+		long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(ticks * 50L) + TimeUnit.SECONDS.toNanos(THREAD_TIMEOUT_SECONDS);
+		while (clientTicks.get() < target) {
+			if (System.nanoTime() > deadline) throw new AssertionError("the client stopped ticking");
+			try {
+				Thread.sleep(5);
+			} catch (InterruptedException e) {
+				throw new AssertionError("interrupted while waiting", e);
+			}
+		}
+	}
+
+	/** Waits until the condition holds on the client, checked once per tick, for at most this many ticks. */
+	void waitFor(Predicate<MinecraftClient> condition, int timeoutTicks) {
+		long end = clientTicks.get() + timeoutTicks;
+		while (!computeOnClient(condition::test)) {
+			if (clientTicks.get() >= end) {
+				throw new AssertionError("the expected state was not reached within " + timeoutTicks + " ticks");
+			}
+			waitTicks(1);
+		}
+	}
+
+	// ------------------------------------------------------------------
+	// Client and server threads
+	// ------------------------------------------------------------------
+
+	void runOnClient(Consumer<MinecraftClient> action) {
+		join(client.submit(() -> action.accept(client)));
+	}
+
+	<T> T computeOnClient(Function<MinecraftClient, T> function) {
+		return join(client.submit(() -> function.apply(client)));
+	}
+
+	void runOnServer(Consumer<MinecraftServer> action) {
+		MinecraftServer server = server();
+		join(server.submit(() -> action.accept(server)));
+	}
+
+	<T> T computeOnServer(Function<MinecraftServer, T> function) {
+		MinecraftServer server = server();
+		return join(server.submit(() -> function.apply(server)));
+	}
+
+	private MinecraftServer server() {
+		MinecraftServer server = client.getServer();
+		if (server == null) throw new AssertionError("no singleplayer world is open");
+		return server;
+	}
+
+	private static <T> T join(CompletableFuture<T> future) {
+		try {
+			return future.get(THREAD_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+		} catch (ExecutionException | CompletionException e) {
+			Throwable cause = e.getCause() != null ? e.getCause() : e;
+			if (cause instanceof Error error) throw error;
+			if (cause instanceof RuntimeException runtime) throw runtime;
+			throw new AssertionError(cause);
+		} catch (TimeoutException e) {
+			throw new AssertionError("the game did not answer within " + THREAD_TIMEOUT_SECONDS + " seconds", e);
+		} catch (InterruptedException e) {
+			throw new AssertionError("interrupted while waiting", e);
+		}
+	}
+
+	// ------------------------------------------------------------------
+	// Input, screens, screenshots
+	// ------------------------------------------------------------------
+
+	/**
+	 * Presses and releases the key this key binding is bound to, through
+	 * {@code Keyboard#onKey}, the method the game is called on for a real key press.
+	 */
+	void pressKey(Function<GameOptions, KeyBinding> keyBinding) {
+		InputUtil.Key key = computeOnClient(c -> KeyBindingHelper.getBoundKeyOf(keyBinding.apply(c.options)));
+		if (key.getCategory() != InputUtil.Type.KEYSYM) {
+			throw new AssertionError("only keyboard keys can be pressed, got " + key);
+		}
+		runOnClient(c -> c.keyboard.onKey(c.getWindow().getHandle(), key.getCode(), 0, GLFW.GLFW_PRESS, 0));
+		waitTicks(1);
+		runOnClient(c -> c.keyboard.onKey(c.getWindow().getHandle(), key.getCode(), 0, GLFW.GLFW_RELEASE, 0));
+	}
+
+	void setScreen(Supplier<Screen> screen) {
+		runOnClient(c -> c.setScreen(screen.get()));
+	}
+
+	/** Saves what is on screen to the run directory's screenshots folder and returns the file. */
+	Path takeScreenshot(String name) {
+		String fileName = String.format("%04d_%s.png", screenshots++, name);
+		Path file = client.runDirectory.toPath().resolve(ScreenshotRecorder.SCREENSHOTS_DIRECTORY).resolve(fileName);
+
+		// The image is written on a worker thread; the callback runs when that is done.
+		CompletableFuture<Void> written = new CompletableFuture<>();
+		runOnClient(c -> ScreenshotRecorder.saveScreenshot(c.runDirectory, fileName, c.getFramebuffer(),
+				message -> written.complete(null)));
+		join(written);
+		if (!Files.isRegularFile(file)) throw new AssertionError("the screenshot " + file + " was not written");
+		return file;
+	}
+}
