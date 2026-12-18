@@ -4,6 +4,14 @@ All notable changes to this project are documented here.
 
 This project follows semantic versioning.
 
+## [1.4.5] - 2026-12-18
+
+### Changed
+- The settings key is now F9 by default. P is also the game's Social Interactions key: depending on the Minecraft version one press did both, or the settings never opened. If you had the mod before, your key stays as it is saved: change it in Options, Controls, Key Binds.
+
+### Fixed
+- Fire mode could leave you burning when the game or the connection stuttered: the water was picked up before the server had used it. It now waits until the fire is out, which takes a tenth to a fifth of a second, and picks the water up after a quarter of a second in any case.
+
 ## [1.4.4] - 2026-11-03
 
 ### Changed
