@@ -6,6 +6,9 @@ This project follows semantic versioning.
 
 ## [1.4.4] - 2026-11-03
 
+### Added
+- Minecraft 26.4 and 26.4.1 support (separate download, needs Java 25).
+
 ### Changed
 - Cloth Config is now optional. Without it the commands still work, and the settings key tells you how to get the settings screen.
 
@@ -13,9 +16,6 @@ This project follows semantic versioning.
 - The HUD showed "Bucket Ready" when your hotbar only had an empty bucket, which can't put out fire. It now shows "Bucket Empty" for that case.
 
 ## [1.4.3] - 2026-09-14
-
-### Added
-- Minecraft 26.3 support (separate download, needs Java 25).
 
 ### Fixed
 - Fire mode left you holding the bucket when the water could not be placed (blocked spot, water already there). The previous item is now restored right away.

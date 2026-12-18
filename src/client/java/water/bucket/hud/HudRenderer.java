@@ -17,7 +17,7 @@ public class HudRenderer {
 
     public static void register() {
         // Drawn after every vanilla HUD element, like the old HudRenderCallback was.
-        HudElementRegistry.addLast(ELEMENT_ID, (context, tickCounter) -> {
+        HudElementRegistry.addLast(ELEMENT_ID, context -> {
 
             if (!ModConfig.INSTANCE.enableHud) return;
 
